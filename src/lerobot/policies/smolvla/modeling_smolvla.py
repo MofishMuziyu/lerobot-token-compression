@@ -54,7 +54,7 @@ policy = SmolVLAPolicy.from_pretrained("lerobot/smolvla_base")
 
 import math
 from collections import deque
-from typing import TypedDict, Unpack
+from typing import Optional, TypedDict, Unpack
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -243,6 +243,20 @@ class SmolVLAPolicy(PreTrainedPolicy):
         self.config = config
         self.init_rtc_processor()
         self.model = VLAFlowMatching(config, rtc_processor=self.rtc_processor)
+
+        from lerobot.policies.smolvla.token_merger import TokenMerger
+        from lerobot.policies.smolvla.skip_frame import SkipFrameVLM
+
+        self.token_merger = TokenMerger(
+            keep_ratio=0.3,
+            edge_threshold=0.03,
+            color_threshold=0.05,
+        )
+        self.skip_frame_checker = SkipFrameVLM(
+            mse_threshold=0.005,
+            max_skip=3,
+        )
+        self.model.token_merger = self.token_merger
         self.reset()
 
     def reset(self):
@@ -250,6 +264,8 @@ class SmolVLAPolicy(PreTrainedPolicy):
         self._queues = {
             ACTION: deque(maxlen=self.config.n_action_steps),
         }
+        if hasattr(self, 'skip_frame_checker'):
+            self.skip_frame_checker.reset()
 
     def init_rtc_processor(self):
         """Initialize RTC processor if RTC is enabled in config."""
@@ -287,9 +303,21 @@ class SmolVLAPolicy(PreTrainedPolicy):
         lang_tokens = batch[f"{OBS_LANGUAGE_TOKENS}"]
         lang_masks = batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
-        actions = self.model.sample_actions(
-            images, img_masks, lang_tokens, lang_masks, state, noise=noise, **kwargs
-        )
+        if self.skip_frame_checker.should_skip(images):
+            self.skip_frame_checker.record_skip()
+            kv = self.skip_frame_checker.get_cached_kv()
+            actions = self.model.sample_actions(
+                images, img_masks, lang_tokens, lang_masks, state,
+                noise=noise, past_key_values=kv, **kwargs,
+            )
+        else:
+            actions = self.model.sample_actions(
+                images, img_masks, lang_tokens, lang_masks, state,
+                noise=noise, **kwargs,
+            )
+            kv = getattr(self.model, '_cached_kv', None)
+            if kv is not None:
+                self.skip_frame_checker.record(images, kv)
 
         # Unpad actions
         original_action_dim = self.config.action_feature.shape[0]
@@ -594,6 +622,10 @@ class VLAFlowMatching(nn.Module):
         self.prefix_length = self.config.prefix_length
         self.rtc_processor = rtc_processor
 
+        self.token_merger = None
+        self._last_attn_weights = None
+        self._last_prefix_pad_masks = None
+
         # Compile model if requested
         if config.compile_model:
             torch.set_float32_matmul_precision("high")
@@ -652,19 +684,24 @@ class VLAFlowMatching(nn.Module):
                 pad_masks.append(image_start_mask)
 
             img_emb = self.vlm_with_expert.embed_image(img)
-            img_emb = img_emb
 
             # Normalize image embeddings
             img_emb_dim = img_emb.shape[-1]
             img_emb = img_emb * torch.tensor(img_emb_dim**0.5, dtype=img_emb.dtype, device=img_emb.device)
 
-            bsize, num_img_embs = img_emb.shape[:2]
-            img_mask = img_mask[:, None].expand(bsize, num_img_embs)
+            if self.token_merger is not None:
+                attn_w = self._last_attn_weights if getattr(self, '_last_attn_weights', None) is not None else None
+                img_emb, merged_mask = self.token_merger(img, img_emb, img_mask, attn_w)
+                num_img_embs = merged_mask.shape[1]
+                img_mask = merged_mask
+            else:
+                bsize, num_img_embs = img_emb.shape[:2]
+                img_mask = img_mask[:, None].expand(bsize, num_img_embs)
 
             embs.append(img_emb)
             pad_masks.append(img_mask)
 
-            att_masks += [0] * (num_img_embs)
+            att_masks += [0] * num_img_embs
             if self.add_image_special_tokens:
                 image_end_token = (
                     self.vlm_with_expert.embed_language_tokens(
@@ -807,8 +844,13 @@ class VLAFlowMatching(nn.Module):
         state,
         noise=None,
         **kwargs: Unpack[ActionSelectKwargs],
+        past_key_values: Optional[dict] = None,
     ) -> Tensor:
-        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)
+
+        If past_key_values is provided (from SkipFrameVLM), the VLM prefix
+        computation is skipped and denoising reuses the cached KV.
+        """
         bsize = state.shape[0]
         device = state.device
 
@@ -816,20 +858,24 @@ class VLAFlowMatching(nn.Module):
             actions_shape = (bsize, self.config.chunk_size, self.config.max_action_dim)
             noise = self.sample_noise(actions_shape, device)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks, state=state
-        )
-        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
-        # Compute image and language key value cache
-        _, past_key_values = self.vlm_with_expert.forward(
-            attention_mask=prefix_att_2d_masks,
-            position_ids=prefix_position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None],
-            use_cache=self.config.use_cache,
-            fill_kv_cache=True,
-        )
+        if past_key_values is not None and self._last_prefix_pad_masks is not None:
+            prefix_pad_masks = self._last_prefix_pad_masks
+        else:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+                images, img_masks, lang_tokens, lang_masks, state=state
+            )
+            prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+            prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+            _, past_key_values = self.vlm_with_expert.forward(
+                attention_mask=prefix_att_2d_masks,
+                position_ids=prefix_position_ids,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, None],
+                use_cache=self.config.use_cache,
+                fill_kv_cache=True,
+            )
+            self._last_prefix_pad_masks = prefix_pad_masks
+            self._cached_kv = past_key_values
         num_steps = self.config.num_steps
         dt = -1.0 / num_steps
 
